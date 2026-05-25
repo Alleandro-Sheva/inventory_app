@@ -1,0 +1,201 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\storeVarianProdukRequest;
+use App\Http\Requests\updateVarianProdukRequest;
+use App\Models\KartuStok;
+use App\Models\VarianProduk;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Storage;
+
+class VarianProdukController extends Controller
+{
+
+    public function store(storeVarianProdukRequest $request)
+    {
+        $fileName = time() . '.' . $request->file('gambar_varian')->getClientOriginalExtension();
+        Storage::disk('public')->putFileAs('varian-produk', $request->file('gambar_varian'), $fileName);
+        VarianProduk::create([
+            'produk_id' => $request->produk_id,
+            'nomor_sku' => VarianProduk::generateNomorSKU(),
+            'nama_varian' => $request->nama_varian,
+            'harga_varian' => $request->harga_varian,
+            'stok_varian' => $request->stok_varian,
+            'gambar_varian' => $fileName
+        ]);
+
+        return response()->json([
+            'message' => 'Data berhasil disimpan'
+        ]);
+    }
+
+    public function update(updateVarianProdukRequest $request, $varian_produk)
+    {
+        $isAdjusment = false;
+        $varian = VarianProduk::findOrFail($varian_produk);
+
+        if($request->stok_varian != $varian->stok_varian) {
+            $isAdjusment = true;
+        }
+
+        $fileName = $varian->gambar_varian;
+
+        if ($request->file('gambar_varian')) {
+            Storage::disk('public')->delete('varian-produk/' . $varian->gambar_varian);
+            $fileName = time() . '.' . $request->file('gambar_varian')->getClientOriginalExtension();
+            Storage::disk('public')->putFileAs('varian-produk', $request->file('gambar_varian'), $fileName);
+        }
+
+        $varian->update([
+            'nama_varian'   => $request->nama_varian,
+            'harga_varian'  => $request->harga_varian,
+            'stok_varian'   => $request->stok_varian,
+            'gambar_varian' => $fileName
+        ]);
+
+
+        if($isAdjusment) {
+            KartuStok::create([
+                'jenis_transaksi' => 'adjustment',
+                'nomor_sku' => $varian->nomor_sku,
+                'stok_akhir' => $varian->stok_varian,
+                'petugas' => Auth::user()->name
+            ]);
+        }
+
+        return response()->json([
+            'message' => 'Data berhasil diupdate'
+        ]);
+    }
+
+    public function destroy($varian_produk) {
+        $varian = VarianProduk::findOrFail($varian_produk);
+        Storage::disk('public')->delete('varian-produk/' . $varian->gambar_varian);
+        $varian->delete();
+        toast()->success('Data berhasil dihapus');
+        return redirect()->route('master-data.produk.show', $varian->produk_id);
+    }
+}
+
+// Dari AI
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\storeVarianProdukRequest;
+use App\Http\Requests\updateVarianProdukRequest;
+use App\Models\KartuStok;
+use App\Models\VarianProduk;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB; // Gunakan DB untuk Transaction
+use Illuminate\Support\Facades\Storage;
+
+class VarianProdukController extends Controller
+{
+    public function store(storeVarianProdukRequest $request)
+    {
+        // PERBAIKAN: Gunakan DB, bukan Storage untuk Transaction
+        DB::beginTransaction();
+
+        try {
+            // 1. Handling File Upload
+            $file = $request->file('gambar_varian');
+            $fileName = time() . '.' . $file->getClientOriginalExtension();
+            Storage::disk('public')->putFileAs('varian-produk', $file, $fileName);
+
+            // 2. Simpan Varian Produk
+            $sku = VarianProduk::generateNomorSKU();
+            $varian = VarianProduk::create([
+                'produk_id' => $request->produk_id,
+                'nomor_sku' => $sku,
+                'nama_varian' => $request->nama_varian,
+                'harga_varian' => $request->harga_varian,
+                'stok_varian' => $request->stok_varian,
+                'gambar_varian' => $fileName
+            ]);
+
+            // 3. Simpan ke Kartu Stok (Saldo Awal)
+            KartuStok::create([
+                'nomor_transaksi' => 'SA-' . time(),
+                'jenis_transaksi' => 'in',
+                'nomor_sku'       => $sku,
+                'jumlah_masuk'    => $request->stok_varian,
+                'jumlah_keluar'   => 0,
+                'stok_akhir'      => $request->stok_varian,
+                'petugas'         => Auth::user()->name ?? 'System',
+            ]);
+
+            DB::commit();
+
+            return response()->json(['message' => 'Data varian dan kartu stok berhasil disimpan']);
+        } catch (\Exception $e) {
+            DB::rollBack();
+            // Hapus file jika database gagal agar storage tidak penuh sampah
+            if (isset($fileName)) {
+                Storage::disk('public')->delete('varian-produk/' . $fileName);
+            }
+
+            return response()->json(['message' => 'Gagal: ' . $e->getMessage()], 500);
+        }
+    }
+
+    public function update(updateVarianProdukRequest $request, $varian_produk)
+    {
+        $varian = VarianProduk::findOrFail($varian_produk);
+
+        DB::beginTransaction();
+
+        try {
+            $isAdjustment = $request->stok_varian != $varian->stok_varian;
+            $fileName = $varian->gambar_varian;
+
+            if ($request->file('gambar_varian')) {
+                Storage::disk('public')->delete('varian-produk/' . $varian->gambar_varian);
+                $fileName = time() . '.' . $request->file('gambar_varian')->getClientOriginalExtension();
+                Storage::disk('public')->putFileAs('varian-produk', $request->file('gambar_varian'), $fileName);
+            }
+
+            // Hitung selisih stok untuk kartu stok
+            $selisih = $request->stok_varian - $varian->stok_varian;
+
+            $varian->update([
+                'nama_varian'   => $request->nama_varian,
+                'harga_varian'  => $request->harga_varian,
+                'stok_varian'   => $request->stok_varian,
+                'gambar_varian' => $fileName
+            ]);
+
+            if ($isAdjustment) {
+                KartuStok::create([
+                    'nomor_transaksi' => 'ADJ-' . time(), // PERBAIKAN: Harus diisi agar tidak error
+                    'jenis_transaksi' => 'adjustment',
+                    'nomor_sku'       => $varian->nomor_sku,
+                    'jumlah_masuk'    => $selisih > 0 ? $selisih : 0,
+                    'jumlah_keluar'   => $selisih < 0 ? abs($selisih) : 0,
+                    'stok_akhir'      => $request->stok_varian,
+                    'petugas'         => Auth::user()->name
+                ]);
+            }
+
+            DB::commit();
+            return response()->json(['message' => 'Data berhasil diupdate']);
+        } catch (\Exception $e) {
+            DB::rollBack();
+            return response()->json(['message' => 'Gagal update: ' . $e->getMessage()], 500);
+        }
+    }
+
+    public function destroy($varian_produk)
+    {
+        $varian = VarianProduk::findOrFail($varian_produk);
+        Storage::disk('public')->delete('varian-produk/' . $varian->gambar_varian);
+        $varian->delete();
+
+        // Opsional: Hapus kartu stok terkait atau biarkan sebagai history
+
+        return redirect()->route('master-data.produk.show', $varian->produk_id)->with('success', 'Data berhasil dihapus');
+    }
+}
+
+
